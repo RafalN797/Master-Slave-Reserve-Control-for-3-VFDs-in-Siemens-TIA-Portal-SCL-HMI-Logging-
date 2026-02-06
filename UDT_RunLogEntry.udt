@@ -1,0 +1,12 @@
+﻿TYPE "UDT_RunLogEntry"
+VERSION : 0.1
+   STRUCT
+      dtlStart {InstructionName := 'DTL'; LibVersion := '1.0'} : DTL;
+      dtlStop {InstructionName := 'DTL'; LibVersion := '1.0'} : DTL;
+      iDevice : Int;
+      iRole : Int;   // 1=master, 2=slave, 3=reserve
+      bActive : Bool;   // TRUE: start zapisany, czeka na stop
+   END_STRUCT;
+
+END_TYPE
+

@@ -1,0 +1,464 @@
+﻿FUNCTION_BLOCK "FB_MasterSlaveReserve_3VFD"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      bEnable : Bool;
+      bAuto : Bool;
+      bDemandSlave : Bool;   // Żądanie pracy 2 maszyn równolegle (master + slave)
+      diRotateMin : DInt;   // Rotacja Mastera – minuty z HMI
+      bResetFaults : Bool;
+      bResetRunTimes : Bool;
+      bResetLog : Bool;
+      aAvailable : Array[1..3] of Bool;
+      aFault : Array[1..3] of Bool;
+      aRunningFb : Array[1..3] of Bool;
+   END_VAR
+
+   VAR_OUTPUT 
+      iMaster : Int;
+      iSlave : Int;
+      iReserve : Int;
+      aCmdRun : Array[1..3] of Bool;   // Komendy RUN do VFD
+      bAnyAvailable : Bool;
+      bDemandNotMet : Bool;   // np. żądasz slave, ale nie ma 2 dostępnych
+      aFaultLatched : Array[1..3] of Bool;   // Fault latched
+      aRunHours : Array[1..3] of DInt;
+      aRunMinutes : Array[1..3] of Int;
+      aRunSeconds : Array[1..3] of Int;
+      aRunLog : Array[1..#ciLogSize] of "UDT_RunLogEntry";
+      iLogHead : Int;
+      diLogCount : DInt;
+      aLogView : Array[1..#ciLogView] of "UDT_RunLogEntry";
+   END_VAR
+
+   VAR 
+      fbRotateTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'; S7_SetPoint := 'False'} : TON_TIME;
+      fbSecTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      tRotatePeriod { S7_SetPoint := 'True'} : Time;
+      bSecTick : Bool;
+      bSecPrev : Bool;
+      bInitDone : Bool;
+      bEnablePrev : Bool;
+      bEnableRise : Bool;
+      aRunningPrev : Array[1..3] of Bool;
+      dtlNow {InstructionName := 'DTL'; LibVersion := '1.0'} : DTL;
+      i : Int;
+      j : Int;
+      iCandidate : Int;
+      iCountAvail : Int;
+      iRoleAtStart : Int;
+      idx : Int;
+      iRetVal : Int;
+      bLogArmed : Bool;
+      bFirstScan : Bool;
+      fbLogArmTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'; S7_SetPoint := 'False'} : TON_TIME;
+   END_VAR
+
+   VAR CONSTANT 
+      ciLogSize : Int := 20;
+      ciDevices : Int := 3;
+      ciLogView : Int := 12;
+   END_VAR
+
+
+BEGIN
+	// =========================================================
+	// Default outputs
+	// =========================================================
+	REGION Default_Outputs
+	    #bAnyAvailable := FALSE;
+	    #bDemandNotMet := FALSE;
+	    
+	    FOR #i := 1 TO #ciDevices DO
+	        #aCmdRun[#i] := FALSE;
+	    END_FOR;
+	END_REGION
+	
+	
+	// =========================================================
+	// Enable edge + block disabled handling
+	// =========================================================
+	REGION Enable_Handling
+	    #bEnableRise := #bEnable AND NOT #bEnablePrev;
+	    #bEnablePrev := #bEnable;
+	    
+	    IF NOT #bEnable THEN
+	        #iMaster := 0;
+	        #iSlave := 0;
+	        #iReserve := 0;
+	        
+	        #fbRotateTimer(IN := FALSE,
+	                       PT := T#0ms);
+	        #fbSecTimer(IN := FALSE,
+	                    PT := T#1S);
+	        #fbLogArmTimer(IN := FALSE,
+	                       PT := T#2S);
+	        
+	        #bLogArmed := FALSE;
+	        RETURN;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Init
+	// =========================================================
+	REGION Init
+	    IF NOT #bInitDone THEN
+	        #iMaster := 0;
+	        #iSlave := 0;
+	        #iReserve := 0;
+	        
+	        #iLogHead := 0;
+	        #diLogCount := 0;
+	        
+	        FOR #i := 1 TO #ciDevices DO
+	            #aFaultLatched[#i] := FALSE;
+	            #aRunHours[#i] := 0;
+	            #aRunMinutes[#i] := 0;
+	            #aRunSeconds[#i] := 0;
+	            
+	            #aRunningPrev[#i] := #aRunningFb[#i];
+	        END_FOR;
+	        
+	        #bLogArmed := FALSE;
+	        #bFirstScan := TRUE;
+	        
+	        #bInitDone := TRUE;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Service resets (faults, runtime, log)
+	// =========================================================
+	REGION Service_Resets
+	    IF #bResetFaults THEN
+	        FOR #i := 1 TO #ciDevices DO
+	            #aFaultLatched[#i] := FALSE;
+	        END_FOR;
+	    END_IF;
+	    
+	    IF #bResetRunTimes THEN
+	        FOR #i := 1 TO #ciDevices DO
+	            #aRunHours[#i] := 0;
+	            #aRunMinutes[#i] := 0;
+	            #aRunSeconds[#i] := 0;
+	        END_FOR;
+	    END_IF;
+	    
+	    IF #bResetLog THEN
+	        #iLogHead := 0;
+	        #diLogCount := 0;
+	        
+	       
+	        FOR #i := 1 TO #ciLogSize DO
+	            #aRunLog[#i].iDevice := 0;
+	            #aRunLog[#i].iRole := 0;
+	            #aRunLog[#i].bActive := FALSE;
+	            #aRunLog[#i].dtlStart := DTL#1970-01-01-00:00:00.000;
+	            #aRunLog[#i].dtlStop := DTL#1970-01-01-00:00:00.000;
+	        END_FOR;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Latch faults
+	// =========================================================
+	REGION Latch_Faults
+	    FOR #i := 1 TO #ciDevices DO
+	        IF #aFault[#i] THEN
+	            #aFaultLatched[#i] := TRUE;
+	        END_IF;
+	    END_FOR;
+	END_REGION
+	
+	
+	// =========================================================
+	// Availability evaluation
+	// =========================================================
+	REGION Availability
+	    #iCountAvail := 0;
+	    FOR #i := 1 TO #ciDevices DO
+	        IF #aAvailable[#i] AND NOT #aFaultLatched[#i] THEN
+	            #iCountAvail := #iCountAvail + 1;
+	        END_IF;
+	    END_FOR;
+	    
+	    #bAnyAvailable := (#iCountAvail > 0);
+	    
+	    IF #bDemandSlave AND (#iCountAvail < 2) THEN
+	        #bDemandNotMet := TRUE;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// REGION 6: Rotation period minutes -> TIME (and clamp)
+	// =========================================================
+	REGION Rotation_Period
+	    IF #diRotateMin < 1 THEN
+	        #diRotateMin := 1;
+	    END_IF;
+	    IF #diRotateMin > 35791 THEN
+	        #diRotateMin := 35791;
+	    END_IF; // ~24.8d
+	    
+	    #tRotatePeriod := DINT_TO_TIME(#diRotateMin * 60000);
+	END_REGION
+	
+	
+	// =========================================================
+	// 1s Tick + runtime counters (H/M/S)
+	// =========================================================
+	REGION Runtime_Counters
+	    #fbSecTimer(IN := TRUE,
+	                PT := T#1S);
+	    
+	    #bSecTick := #fbSecTimer.Q AND NOT #bSecPrev;
+	    #bSecPrev := #fbSecTimer.Q;
+	    
+	    IF #bSecTick THEN
+	        #fbSecTimer(IN := FALSE,
+	                    PT := T#1S);
+	        
+	        FOR #i := 1 TO #ciDevices DO
+	            IF #aRunningFb[#i] THEN
+	                #aRunSeconds[#i] := #aRunSeconds[#i] + 1;
+	                
+	                IF #aRunSeconds[#i] >= 60 THEN
+	                    #aRunSeconds[#i] := 0;
+	                    #aRunMinutes[#i] := #aRunMinutes[#i] + 1;
+	                END_IF;
+	                
+	                IF #aRunMinutes[#i] >= 60 THEN
+	                    #aRunMinutes[#i] := 0;
+	                    #aRunHours[#i] := #aRunHours[#i] + 1;
+	                END_IF;
+	            END_IF;
+	        END_FOR;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Role selection (AUTO)
+	// =========================================================
+	REGION Role_Selection_AUTO
+	    IF NOT #bAuto THEN
+	        // manual
+	        #iMaster := 0;
+	        #iSlave := 0;
+	        #iReserve := 0;
+	    ELSE
+	        // --- walidacja mastera ---
+	        IF (#iMaster < 1) OR (#iMaster > #ciDevices) THEN
+	            #iMaster := 0;
+	        END_IF;
+	        
+	        IF #iMaster <> 0 THEN
+	            IF (NOT #aAvailable[#iMaster]) OR #aFaultLatched[#iMaster] THEN
+	                #iMaster := 0;
+	            END_IF;
+	        END_IF;
+	        
+	        // --- wybór mastera jeśli brak ---
+	        IF #iMaster = 0 THEN
+	            FOR #i := 1 TO #ciDevices DO
+	                IF #aAvailable[#i] AND NOT #aFaultLatched[#i] THEN
+	                    #iMaster := #i;
+	                    EXIT;
+	                END_IF;
+	            END_FOR;
+	            
+	            // nowy master -> pełen okres
+	            RESET_TIMER(#fbRotateTimer);
+	        END_IF;
+	        
+	        // --- rotacja mastera ---
+	        PRESET_TIMER(PT := #tRotatePeriod,
+	                     TIMER := #fbRotateTimer);
+	        #fbRotateTimer(IN := TRUE,
+	                       PT := #tRotatePeriod);
+	        
+	        IF #fbRotateTimer.Q THEN
+	            #iCandidate := 0;
+	            
+	            // wybierz następny dostępny po masterze (cyklicznie)
+	            FOR #j := 1 TO #ciDevices DO
+	                #i := #iMaster + #j;
+	                IF #i > #ciDevices THEN
+	                    #i := #i - #ciDevices;
+	                END_IF;
+	                
+	                IF #aAvailable[#i] AND NOT #aFaultLatched[#i] THEN
+	                    #iCandidate := #i;
+	                    EXIT;
+	                END_IF;
+	            END_FOR;
+	            
+	            IF (#iCandidate <> 0) AND (#iCandidate <> #iMaster) THEN
+	                #iMaster := #iCandidate;
+	            END_IF;
+	            
+	            RESET_TIMER(#fbRotateTimer);
+	        END_IF;
+	        
+	        // --- wybór slave ---
+	        #iSlave := 0;
+	        IF #bDemandSlave THEN
+	            FOR #i := 1 TO #ciDevices DO
+	                IF (#i <> #iMaster) THEN
+	                    IF #aAvailable[#i] AND NOT #aFaultLatched[#i] THEN
+	                        #iSlave := #i;
+	                        EXIT;
+	                    END_IF;
+	                END_IF;
+	            END_FOR;
+	        END_IF;
+	        
+	        // --- reserve: pozostała maszyna ---
+	        #iReserve := 0;
+	        FOR #i := 1 TO #ciDevices DO
+	            IF (#i <> #iMaster) AND (#i <> #iSlave) THEN
+	                #iReserve := #i;
+	                EXIT;
+	            END_IF;
+	        END_FOR;
+	        
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Commands to VFD
+	// =========================================================
+	REGION Commands
+	    IF #bAuto AND #bAnyAvailable THEN
+	        IF #iMaster <> 0 THEN
+	            #aCmdRun[#iMaster] := TRUE;
+	        END_IF;
+	        
+	        IF #bDemandSlave AND (#iSlave <> 0) THEN
+	            #aCmdRun[#iSlave] := TRUE;
+	        END_IF;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Read time (DTL)
+	// =========================================================
+	REGION Read_Time
+	    
+	    #iRetVal := RD_SYS_T(#dtlNow);
+	END_REGION
+	
+	
+	// =========================================================
+	//  Arm logging (ignore edges after start/enable)
+	// =========================================================
+	REGION Log_Arming
+	    IF #bEnableRise OR #bFirstScan THEN
+	        // ustaw prev 
+	        FOR #i := 1 TO #ciDevices DO
+	            #aRunningPrev[#i] := #aRunningFb[#i];
+	        END_FOR;
+	        
+	        #bLogArmed := FALSE;
+	        #fbLogArmTimer(IN := TRUE,
+	                       PT := T#2S);
+	        
+	        #bFirstScan := FALSE;
+	    END_IF;
+	    
+	    IF #fbLogArmTimer.Q THEN
+	        #fbLogArmTimer(IN := FALSE,
+	                       PT := T#2S);
+	        #bLogArmed := TRUE;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	//  Logging START/STOP (based on real running feedback)
+	// =========================================================
+	REGION Logging_StartStop
+	    IF #bLogArmed THEN
+	        
+	        // 
+	        IF #dtlNow.YEAR >= 2020 THEN
+	            
+	            FOR #i := 1 TO #ciDevices DO
+	                
+	                // rola w momencie START
+	                #iRoleAtStart := 0;
+	                IF #i = #iMaster THEN
+	                    #iRoleAtStart := 1;
+	                ELSIF #i = #iSlave THEN
+	                    #iRoleAtStart := 2;
+	                ELSIF #i = #iReserve THEN
+	                    #iRoleAtStart := 3;
+	                END_IF;
+	                
+	                // START edge
+	                IF #aRunningFb[#i] AND NOT #aRunningPrev[#i] THEN
+	                    #iLogHead := #iLogHead + 1;
+	                    IF #iLogHead > #ciLogSize THEN
+	                        #iLogHead := 1;
+	                    END_IF;
+	                    #diLogCount := #diLogCount + 1;
+	                    
+	                    #aRunLog[#iLogHead].dtlStart := #dtlNow;
+	                    
+	                    
+	                    #aRunLog[#iLogHead].dtlStop := DTL#1970-01-01-00:00:00.000;
+	                    
+	                    #aRunLog[#iLogHead].iDevice := #i;
+	                    #aRunLog[#iLogHead].iRole := #iRoleAtStart;
+	                    #aRunLog[#iLogHead].bActive := TRUE;
+	                END_IF;
+	                
+	                // STOP edge
+	                IF (NOT #aRunningFb[#i]) AND #aRunningPrev[#i] THEN
+	                    #idx := #iLogHead;
+	                    FOR #j := 1 TO #ciLogSize DO
+	                        IF #idx < 1 THEN
+	                            #idx := #ciLogSize;
+	                        END_IF;
+	                        
+	                        IF #aRunLog[#idx].bActive AND (#aRunLog[#idx].iDevice = #i) THEN
+	                            #aRunLog[#idx].dtlStop := #dtlNow;
+	                            #aRunLog[#idx].bActive := FALSE;
+	                            EXIT;
+	                        END_IF;
+	                        
+	                        #idx := #idx - 1;
+	                    END_FOR;
+	                END_IF;
+	                
+	                #aRunningPrev[#i] := #aRunningFb[#i];
+	            END_FOR;
+	            
+	        END_IF;
+	    END_IF;
+	END_REGION
+	
+	
+	// =========================================================
+	// Build LogView for HMI (latest entries, newest first)
+	// =========================================================
+	REGION Build_LogView
+	    #idx := #iLogHead;
+	    
+	    FOR #i := 1 TO #ciLogView DO
+	        IF #idx < 1 THEN
+	            #idx := #ciLogSize;
+	        END_IF;
+	        #aLogView[#i] := #aRunLog[#idx];
+	        #idx := #idx - 1;
+	    END_FOR;
+	END_REGION
+END_FUNCTION_BLOCK
+
